@@ -1,0 +1,76 @@
+name: Merge Gate
+
+# Rollout-gate enforcement: the check `merge-gate` FAILS while a PR carries a
+# gate label (`hold` / `do-not-merge` / `needs-gate`), so no merge path -
+# auto-merge, merge queue or a manual click - can land a gated PR until the
+# label is removed:
+#   gh pr edit <N> --remove-label <hold|do-not-merge|needs-gate>
+# If the label was already on the PR at its last push, that push's enterprise
+# run failed too, and removing the label does not re-run it: push again, or
+# close and reopen the PR (AI-Agents-Misc/zelda-bootstrap-test3#10).
+#
+# LABEL CHANGES ONLY. The enterprise ruleset "merge-gate on every PR" runs
+# AI-Agents-Misc/.github `.github/workflows/merge-gate-required.yml` in every
+# repo on opened / synchronize / reopened and on merge_group, and reports the
+# same check name. A ruleset-required workflow never fires on `labeled` /
+# `unlabeled` (tested on Shared-Infra/terminal-dashboard#16), so this copy
+# re-runs the check on label changes and nothing else; GitHub judges the newest
+# `merge-gate` result, so a label added after the last push blocks. Running
+# this copy on pushes as well billed a second job for the same answer.
+#
+# A SKIPPED JOB COUNTS AS PASSING, so the job skips only when no gate label is
+# involved: the changed label is not a gate label AND the PR carries none
+# (`contains` compares case-insensitively). Then the gate is clear anyway. With
+# any gate label present the job runs, re-reads the live labels and fails.
+#
+# FAILS CLOSED: labels compare case-insensitively (GitHub treats `Hold` and
+# `hold` as one label), and a failed label lookup exits non-zero.
+#
+# NOTE - no `paths:` filter (intentional): a required check gated by `paths:`
+# leaves PRs on "Expected - Waiting for status" forever.
+
+on:
+  pull_request:
+    types: [labeled, unlabeled]
+
+concurrency:
+  group: merge-gate-labels-${{ github.repository }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  merge-gate:
+    if: >-
+      contains(fromJSON('["hold","do-not-merge","needs-gate"]'), github.event.label.name)
+      || contains(github.event.pull_request.labels.*.name, 'hold')
+      || contains(github.event.pull_request.labels.*.name, 'do-not-merge')
+      || contains(github.event.pull_request.labels.*.name, 'needs-gate')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail if a rollout-gate label is present
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # Live labels, not the event payload: a later label change may already
+          # have landed, and the newest result must reflect the PR as it is now.
+          present="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --paginate --jq '.[].name')"
+          gate_labels="hold do-not-merge needs-gate"
+          present_lc="$(printf '%s\n' "$present" | tr '[:upper:]' '[:lower:]')"
+          found=""
+          for g in $gate_labels; do
+            if printf '%s\n' "$present_lc" | grep -Fxq "$g"; then
+              found="$found $g"
+            fi
+          done
+          if [ -n "$found" ]; then
+            echo "::error::Rollout gate active - PR carries gate label(s):$found"
+            echo "Clear it with: gh pr edit $PR --remove-label$found"
+            exit 1
+          fi
+          echo "No rollout-gate label present (checked: $gate_labels) - gate clear."
